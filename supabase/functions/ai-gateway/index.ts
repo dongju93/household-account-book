@@ -22,8 +22,8 @@ import {
   jsonResponse,
   type GatewayDeps,
 } from './gateway.ts'
-import { OpenAIError, callOpenAIStructured } from './openai.ts'
-import type { ClaimQuotaResult } from './types.ts'
+import { OpenAIError, callOpenAIPrompt, callOpenAIStructured } from './openai.ts'
+import { FUND_TYPES, type ClaimQuotaResult, type FundType } from './types.ts'
 
 Deno.serve(async (req: Request) => {
   // Preflight must answer even when secrets are missing, or the browser reports
@@ -227,6 +227,44 @@ function buildDeps(req: Request): GatewayDeps {
         reasoningEffort,
         safetyIdentifier,
       })
+    },
+
+    async callOpenAIPrompt(args) {
+      if (!openaiKey) {
+        throw new OpenAIError('upstream', 'OPENAI_API_KEY is not configured', {
+          reason: 'missing_key',
+        })
+      }
+      return callOpenAIPrompt({ apiKey: openaiKey, ...args })
+    },
+
+    async listChatCategories(ledgerId) {
+      // User JWT: RLS limits the read to ledgers the caller belongs to.
+      // Active first so a name shared with an inactive category keeps the active type.
+      const { data, error } = await userClient
+        .from('categories')
+        .select('name, type')
+        .eq('ledger_id', ledgerId)
+        .order('is_active', { ascending: false })
+        .order('sort_order', { ascending: true })
+      if (error) throw new Error(error.message)
+      return (data ?? []).flatMap((row) =>
+        typeof row.name === 'string' && (FUND_TYPES as readonly string[]).includes(row.type)
+          ? [{ name: row.name, type: row.type as FundType }]
+          : [],
+      )
+    },
+
+    async readChatLedgerMonths(ledgerId, months, today) {
+      // User JWT, not service role: the RPC is SECURITY INVOKER and checks
+      // membership itself, and materialization must run with the caller's role.
+      const { data, error } = await userClient.rpc('chat_ledger_months', {
+        p_ledger: ledgerId,
+        p_months: months.map((m) => `${m}-01`),
+        p_today: today,
+      })
+      if (error) throw new Error(`${error.code ?? ''} ${error.message}`.trim())
+      return data
     },
 
     logAudit(entry) {

@@ -16,6 +16,8 @@ import {
   REASONING_HEADROOM_TOKENS,
   TOKEN_ESTIMATE,
   VISIBLE_OUTPUT_TOKENS,
+  CHAT_TURN_DEADLINE_CEILING_MS,
+  chatTurnDeadlineMsFor,
 } from './config.ts'
 import { CHAT_TURN_LIMITS } from './config.ts'
 import { handleAiGateway, safetyIdentifierFor, type GatewayDeps } from './gateway.ts'
@@ -109,6 +111,11 @@ function makeDeps(partial: Partial<GatewayDeps> = {}): TrackedDeps {
       promptTokens: 10,
       completionTokens: 5,
     }),
+    callOpenAIPrompt: async () => {
+      throw new Error('callOpenAIPrompt not scripted for this test')
+    },
+    listChatCategories: async () => [],
+    readChatLedgerMonths: async () => ({ rows: [], incompleteMonths: [] }),
     logAudit: () => {},
     nowMs: () => 1_000_000,
     ...partial,
@@ -137,6 +144,13 @@ function makeDeps(partial: Partial<GatewayDeps> = {}): TrackedDeps {
     counters.openAiCalls++
     deps.openAiCalls = counters.openAiCalls
     return openAiInner(...args)
+  }
+  // chat_turn's plan and answer calls count as provider calls too.
+  const promptInner = deps.callOpenAIPrompt
+  deps.callOpenAIPrompt = async (...args) => {
+    counters.openAiCalls++
+    deps.openAiCalls = counters.openAiCalls
+    return promptInner(...args)
   }
 
   return deps
@@ -975,56 +989,82 @@ describe('validateFeatureResult (structured output schema)', () => {
   })
 })
 
-// ── S12 · chat_turn (docs/4-1 S12 acceptance) ────────────────────────────────
+// ── chat_turn: plan → server-side ledger read → answer ───────────────────────
 
-function chatBody(over: Record<string, unknown> = {}, inputOver: Record<string, unknown> = {}) {
-  return {
-    feature: 'chat_turn',
-    ledgerId: LEDGER,
-    input: {
-      messages: [{ role: 'user', content: '이번 달 식비 얼마 썼어?' }],
-      context: {
-        today: '2026-09-19',
-        currentMonth: '2026-09',
-        months: [
-          {
-            month: '2026-09',
-            income: 3_000_000,
-            expense: 1_200_000,
-            saving: 500_000,
-            investment: 0,
-            balance: 1_300_000,
-            topExpenses: [{ name: '식비', amount: 400_000, pct: 33 }],
-          },
-        ],
-        achievements: [
-          { name: '식비', type: 'expense', target: 500_000, actual: 400_000, status: '정상' },
-        ],
-        categoryChanges: [],
-        truncated: false,
-      },
-      ...inputOver,
+/** 2026-12-01 12:00 KST — "작년" = 2025, "재작년" = 2024. */
+const CHAT_NOW_MS = Date.parse('2026-12-01T03:00:00Z')
+
+function chatBody(messages: unknown = [{ role: 'user', content: '작년 월별 식비는?' }]) {
+  return { feature: 'chat_turn', ledgerId: LEDGER, input: { messages } }
+}
+
+type PromptCall = Parameters<GatewayDeps['callOpenAIPrompt']>[0]
+
+/** Rows the fake `chat_ledger_months` returns: 식비 = month number × ₩10,000. */
+function fakeLedgerRows(months: string[]) {
+  return months.flatMap((m) => [
+    {
+      month: m,
+      category: '식비',
+      type: 'expense',
+      amount: Number(m.slice(5)) * 10_000,
+      target: 500_000,
+    },
+    { month: m, category: '급여', type: 'income', amount: 3_000_000, target: null },
+  ])
+}
+
+/**
+ * Scripted provider: each turn makes a plan call (answered with `plans[i]`)
+ * and an answer call. Records every prompt and every ledger read.
+ */
+function chatHarness(
+  plans: unknown[],
+  over: Partial<GatewayDeps> = {},
+  answer: unknown = { reply: '답변입니다.' },
+) {
+  const calls: PromptCall[] = []
+  const reads: { months: string[]; today: string }[] = []
+  let planIndex = 0
+  const deps = makeDeps({
+    nowMs: () => CHAT_NOW_MS,
+    listChatCategories: async () => [
+      { name: '식비', type: 'expense' },
+      { name: '급여', type: 'income' },
+    ],
+    readChatLedgerMonths: async (_ledger, months, today) => {
+      reads.push({ months, today })
+      return { rows: fakeLedgerRows(months), incompleteMonths: [] }
+    },
+    callOpenAIPrompt: async (args) => {
+      calls.push(args)
+      const isPlan = args.prompt.schemaName === 'chat_query_plan'
+      const content = isPlan ? plans[planIndex++] : answer
+      const check = args.validate(content)
+      if (!check.ok) throw new OpenAIError('parse', check.message, { reason: 'parse' })
+      return {
+        content,
+        model: args.model,
+        promptTokens: isPlan ? 100 : 400,
+        completionTokens: isPlan ? 10 : 60,
+      }
     },
     ...over,
-  }
-}
-
-function chatDeps(partial: Partial<GatewayDeps> = {}) {
-  return makeDeps({
-    callOpenAI: async () => ({
-      content: { reply: '이번 달 식비는 ₩400,000입니다.' },
-      model: 'gpt-5.6-luna',
-      promptTokens: 300,
-      completionTokens: 40,
-    }),
-    ...partial,
   })
+  return { deps, calls, reads }
 }
 
-describe('S12 chat_turn acceptance', () => {
-  it('AI_CHAT_ENABLED 미설정 → flag_off (claim·OpenAI 전, 옵트아웃 조회 전)', async () => {
+function ledgerReadOf(call: PromptCall) {
+  return JSON.parse(call.prompt.user.match(/<ledger_read>\n(.+)\n<\/ledger_read>/)![1]) as Record<
+    string,
+    unknown
+  >
+}
+
+describe('chat_turn gates (unchanged by the server-side read)', () => {
+  it('AI_CHAT_ENABLED 미설정 → flag_off (claim·provider 전, 옵트아웃 조회 전)', async () => {
     let settingsLookups = 0
-    const deps = chatDeps({
+    const { deps } = chatHarness([], {
       aiChatEnabledEnv: undefined,
       isInAppAiEnabled: async () => {
         settingsLookups++
@@ -1039,129 +1079,342 @@ describe('S12 chat_turn acceptance', () => {
     expect(deps.openAiCalls).toBe(0)
   })
 
-  it('AI_CHAT_ENABLED="false"/"TRUE " 등 literal "true" 외 → flag_off; 다른 feature는 영향 없음', async () => {
+  it('literal "true" 외 → flag_off; 전역 플래그 off면 chat도 off; 다른 feature는 영향 없음', async () => {
     for (const value of ['false', '1', 'yes', '']) {
-      const res = await postJson(chatBody(), chatDeps({ aiChatEnabledEnv: value }))
+      const res = await postJson(chatBody(), chatHarness([], { aiChatEnabledEnv: value }).deps)
       expect((await res.json()).code).toBe('flag_off')
     }
-    // Trimmed/case-insensitive like the global flag.
-    const ok = await postJson(chatBody(), chatDeps({ aiChatEnabledEnv: ' TRUE ' }))
-    expect(ok.status).toBe(200)
-    // The chat flag never gates the other features.
+    const global = await postJson(chatBody(), makeDeps({ aiFeaturesEnabledEnv: 'false' }))
+    expect((await global.json()).code).toBe('flag_off')
     const other = await postJson(baseNlBody(), makeDeps({ aiChatEnabledEnv: undefined }))
     expect(other.status).toBe(200)
   })
 
-  it('전역 AI_FEATURES_ENABLED=false면 chat 플래그가 true여도 flag_off', async () => {
-    const res = await postJson(chatBody(), chatDeps({ aiFeaturesEnabledEnv: 'false' }))
-    expect((await res.json()).code).toBe('flag_off')
-  })
-
-  it('옵트아웃 → forbidden (claim 전)', async () => {
-    const deps = chatDeps({ isInAppAiEnabled: async () => false })
-    const res = await postJson(chatBody(), deps)
-    expect(res.status).toBe(403)
+  it('옵트아웃 → forbidden; 최소 역할은 viewer', async () => {
+    const optedOut = chatHarness([], { isInAppAiEnabled: async () => false })
+    const res = await postJson(chatBody(), optedOut.deps)
     expect((await res.json()).code).toBe('forbidden')
-    expect(deps.claims).toBe(0)
-  })
+    expect(optedOut.deps.claims).toBe(0)
 
-  it('viewer 최소 역할: is_ledger_member(viewer)로 조회', async () => {
     const roles: string[] = []
-    const deps = chatDeps({
+    const { deps } = chatHarness([{ ranges: [], categories: [] }], {
       isLedgerMember: async (_u, _l, role) => {
         roles.push(role)
         return true
       },
     })
-    const res = await postJson(chatBody(), deps)
-    expect(res.status).toBe(200)
+    expect((await postJson(chatBody(), deps)).status).toBe(200)
     expect(roles).toEqual(['viewer'])
     expect(FEATURE_MIN_ROLE.chat_turn).toBe('viewer')
   })
 
-  it('messages > 12 → validation (claim·OpenAI 없음)', async () => {
-    const messages = Array.from({ length: CHAT_TURN_LIMITS.messagesMax + 1 }, (_, i) => ({
+  it('messages > 12, content > 500자, 마지막 assistant → validation (claim·provider 없음)', async () => {
+    const tooMany = Array.from({ length: CHAT_TURN_LIMITS.messagesMax + 1 }, (_, i) => ({
       role: i % 2 === 0 ? 'user' : 'assistant',
       content: `m${i}`,
     }))
-    const deps = chatDeps()
-    const res = await postJson(chatBody({}, { messages }), deps)
+    const tooLong = [{ role: 'user', content: 'ㄱ'.repeat(CHAT_TURN_LIMITS.contentMax + 1) }]
+    const assistantLast = [
+      { role: 'user', content: '안녕' },
+      { role: 'assistant', content: '무엇을 도와드릴까요?' },
+    ]
+    for (const messages of [tooMany, tooLong, assistantLast]) {
+      const { deps } = chatHarness([])
+      const res = await postJson(chatBody(messages), deps)
+      expect((await res.json()).code).toBe('validation')
+      expect(deps.claims).toBe(0)
+      expect(deps.openAiCalls).toBe(0)
+    }
+  })
+
+  it('폐기된 클라이언트 스냅샷(context)을 보내면 validation — 근거로 오인되지 않게', async () => {
+    const { deps } = chatHarness([])
+    const body = chatBody()
+    const res = await postJson({ ...body, input: { ...body.input, context: { months: [] } } }, deps)
     expect(res.status).toBe(400)
     expect((await res.json()).code).toBe('validation')
     expect(deps.claims).toBe(0)
-    expect(deps.openAiCalls).toBe(0)
   })
 
-  it('content > 500자 → validation', async () => {
-    const deps = chatDeps()
-    const res = await postJson(
-      chatBody(
-        {},
-        { messages: [{ role: 'user', content: 'ㄱ'.repeat(CHAT_TURN_LIMITS.contentMax + 1) }] },
-      ),
-      deps,
-    )
-    expect((await res.json()).code).toBe('validation')
-    expect(deps.claims).toBe(0)
-  })
-
-  it('context 스냅샷 > 8KiB → validation', async () => {
-    const deps = chatDeps()
-    const context = { pad: 'x'.repeat(CHAT_TURN_LIMITS.contextMaxBytes) }
-    const res = await postJson(chatBody({}, { context }), deps)
-    expect((await res.json()).code).toBe('validation')
-    expect(deps.claims).toBe(0)
-  })
-
-  it('마지막 message가 assistant → validation', async () => {
-    const deps = chatDeps()
-    const res = await postJson(
-      chatBody(
-        {},
-        {
-          messages: [
-            { role: 'user', content: '안녕' },
-            { role: 'assistant', content: '무엇을 도와드릴까요?' },
-          ],
-        },
-      ),
-      deps,
-    )
-    expect((await res.json()).code).toBe('validation')
-    expect(deps.claims).toBe(0)
-  })
-
-  it('정상 턴: 비캐시 → 매 턴 claim → OpenAI → settle; dataVersionHash 불필요', async () => {
-    const deps = chatDeps()
-    const res = await postJson(chatBody(), deps)
-    expect(res.status).toBe(200)
-    const json = await res.json()
-    expect(json.ok).toBe(true)
-    expect(json.result.reply).toBe('이번 달 식비는 ₩400,000입니다.')
-    expect(json.cached).toBe(false)
-    expect(deps.claims).toBe(1)
-    expect(deps.openAiCalls).toBe(1)
-    expect(deps.settles).toBe(1)
-    expect(CACHEABLE_FEATURES.has('chat_turn')).toBe(false)
-  })
-
-  it('quota 초과 → 429 quota_exceeded (OpenAI 미호출)', async () => {
-    const deps = chatDeps({
+  it('quota 초과 → 429 (provider·ledger read 없음)', async () => {
+    const { deps, reads } = chatHarness([], {
       claimQuota: async () => ({ ok: false, reason: 'daily' }),
     })
     const res = await postJson(chatBody(), deps)
     expect(res.status).toBe(429)
-    expect((await res.json()).code).toBe('quota_exceeded')
     expect(deps.openAiCalls).toBe(0)
+    expect(reads).toHaveLength(0)
+  })
+})
+
+describe('chat_turn: questions answered from server-side ledger reads', () => {
+  it('“작년 월별 식비는?” → 2025 12개월을 읽고, 실제 조회 범위를 scope로 돌려준다', async () => {
+    const { deps, calls, reads } = chatHarness([
+      { ranges: [{ start: '2025-01', end: '2025-12' }], categories: ['식비'] },
+    ])
+    const res = await postJson(chatBody(), deps)
+    expect(res.status).toBe(200)
+    const json = await res.json()
+
+    expect(reads).toEqual([
+      {
+        months: Array.from({ length: 12 }, (_, i) => `2025-${String(i + 1).padStart(2, '0')}`),
+        today: '2026-12-01',
+      },
+    ])
+    expect(json.result).toEqual({
+      reply: '답변입니다.',
+      scope: {
+        kind: 'ledger',
+        asOf: '2026-12-01',
+        ranges: [{ start: '2025-01', end: '2025-12' }],
+        categories: ['식비'],
+        adjusted: false,
+        incompleteMonths: [],
+      },
+    })
+    expect(validateFeatureResult('chat_turn', json.result).ok).toBe(true)
+
+    // The answer call sees real per-month figures summed by the server.
+    const read = ledgerReadOf(calls[1]) as {
+      조회기간: {
+        요청카테고리: { 합계: string; 월별: { 월: string; 금액: string; 목표: string }[] }[]
+      }[]
+    }
+    const food = read.조회기간[0].요청카테고리[0]
+    expect(food.월별[0]).toEqual({
+      월: '2025-01',
+      금액: '₩10,000',
+      목표: '₩500,000',
+      남은금액: '₩490,000',
+    })
+    expect(food.월별[11].금액).toBe('₩120,000')
+    expect(food.합계).toBe('₩780,000')
   })
 
-  it('reply 결과 검증: 빈 문자열·초과 길이 거부, 정상 허용', () => {
-    expect(validateFeatureResult('chat_turn', { reply: '' }).ok).toBe(false)
-    expect(validateFeatureResult('chat_turn', { reply: '   ' }).ok).toBe(false)
+  it('“그럼 재작년은?” 후속 질문 → 대화를 받은 plan이 2024를 고르고, 2024만 읽는다', async () => {
+    const { deps, calls, reads } = chatHarness([
+      { ranges: [{ start: '2024-01', end: '2024-12' }], categories: ['식비'] },
+    ])
+    const res = await postJson(
+      chatBody([
+        { role: 'user', content: '작년 월별 식비는?' },
+        { role: 'assistant', content: '2025년 식비는 1월 ₩10,000 …' },
+        { role: 'user', content: '그럼 재작년은?' },
+      ]),
+      deps,
+    )
+    const json = await res.json()
+    expect(json.result.scope.ranges).toEqual([{ start: '2024-01', end: '2024-12' }])
+    expect(reads[0].months[0]).toBe('2024-01')
+    expect(reads[0].months).toHaveLength(12)
+    // The planner received the whole conversation to resolve "그럼".
+    expect(calls[0].prompt.user).toContain('작년 월별 식비는?')
+    expect(calls[0].prompt.user).toContain('그럼 재작년은?')
+    expect(calls[0].prompt.user).toContain('"기준일":"2026-12-01"')
+  })
+
+  it('플래너가 미래·창 밖까지 요청하면 서버가 잘라서 읽고 adjusted로 알린다', async () => {
+    const { deps, reads } = chatHarness([
+      { ranges: [{ start: '2026-06', end: '2027-03' }], categories: [] },
+    ])
+    const json = await (await postJson(chatBody(), deps)).json()
+    expect(json.result.scope).toMatchObject({
+      kind: 'ledger',
+      ranges: [{ start: '2026-06', end: '2026-12' }],
+      adjusted: true,
+    })
+    expect(reads[0].months.at(-1)).toBe('2026-12')
+  })
+
+  it('조회 창 밖만 요청 → 읽지 않고 none/out_of_window, 답변은 그 사실을 안내할 자료로 받는다', async () => {
+    const { deps, calls, reads } = chatHarness([
+      { ranges: [{ start: '2015-01', end: '2015-12' }], categories: [] },
+    ])
+    const json = await (await postJson(chatBody(), deps)).json()
+    expect(reads).toHaveLength(0)
+    expect(json.result.scope).toEqual({ kind: 'none', reason: 'out_of_window' })
+    expect(ledgerReadOf(calls[1])).toMatchObject({
+      조회여부: false,
+      사유: '조회가능범위밖',
+      조회가능범위: '2022-01 ~ 2026-12',
+    })
+  })
+
+  it('장부가 필요 없는 질문 → 읽지 않고 none/not_needed', async () => {
+    const { deps, reads } = chatHarness([{ ranges: [], categories: [] }])
+    const json = await (await postJson(chatBody([{ role: 'user', content: '안녕?' }]), deps)).json()
+    expect(reads).toHaveLength(0)
+    expect(json.result.scope).toEqual({ kind: 'none', reason: 'not_needed' })
+  })
+
+  it('모델이 answer에 scope를 지어내도 응답 scope는 서버가 실행한 조회만 반영', async () => {
+    const { deps } = chatHarness(
+      [{ ranges: [{ start: '2025-01', end: '2025-12' }], categories: [] }],
+      {},
+      { reply: '답변', scope: { kind: 'ledger', ranges: [{ start: '2010-01', end: '2026-12' }] } },
+    )
+    const json = await (await postJson(chatBody(), deps)).json()
+    expect(json.result.scope.ranges).toEqual([{ start: '2025-01', end: '2025-12' }])
+  })
+
+  it('viewer가 미반영 고정 항목이 있는 달을 읽으면 scope.incompleteMonths로 드러난다', async () => {
+    const { deps } = chatHarness(
+      [{ ranges: [{ start: '2025-01', end: '2025-03' }], categories: [] }],
+      {
+        readChatLedgerMonths: async (_l, months) => ({
+          rows: fakeLedgerRows(months),
+          incompleteMonths: ['2025-02'],
+        }),
+      },
+    )
+    const json = await (await postJson(chatBody(), deps)).json()
+    expect(json.result.scope.incompleteMonths).toEqual(['2025-02'])
+  })
+})
+
+describe('chat_turn: billing across two provider calls', () => {
+  it('정상 턴: 비캐시, claim 1회 → plan+answer 2회 → 합산 usage로 settle', async () => {
+    const settled: number[][] = []
+    let estimate = 0
+    const { deps } = chatHarness([{ ranges: [], categories: [] }], {
+      claimQuota: async (_u, _f, tokenEstimate) => {
+        estimate = tokenEstimate
+        return {
+          ok: true as const,
+          remaining_daily: 1,
+          remaining_monthly: 1,
+          remaining_tokens_month: 1,
+          day: '2026-12-01',
+        }
+      },
+      settleQuota: async (_u, _f, prompt, completion) => {
+        settled.push([prompt, completion])
+      },
+    })
+    const res = await postJson(chatBody(), deps)
+    expect(res.status).toBe(200)
+    expect((await res.json()).cached).toBe(false)
+    expect(CACHEABLE_FEATURES.has('chat_turn')).toBe(false)
+    expect(deps.claims).toBe(1)
+    expect(deps.openAiCalls).toBe(2)
+    expect(settled).toEqual([[500, 70]])
+    // Reasoning is reserved once per provider call.
+    expect(estimate).toBe(TOKEN_ESTIMATE.chat_turn + 2 * REASONING_ESTIMATE_TOKENS.low)
+  })
+
+  it('plan 호출은 턴 deadline의 절반 이하, answer는 남은 시간', async () => {
+    const { deps, calls } = chatHarness([{ ranges: [], categories: [] }])
+    await postJson(chatBody(), deps)
+    expect(calls[0].deadlineMs).toBeLessThanOrEqual(chatTurnDeadlineMsFor('low') / 2)
+    expect(calls[1].deadlineMs).toBe(chatTurnDeadlineMsFor('low'))
+    expect(calls[1].deadlineMs).toBeLessThanOrEqual(CHAT_TURN_DEADLINE_CEILING_MS)
+  })
+
+  it('plan 뒤 ledger read 실패 → 502 upstream, plan usage로 settle(환불 아님), audit ledger_read', async () => {
+    const audits: Record<string, unknown>[] = []
+    const settled: number[][] = []
+    const { deps } = chatHarness(
+      [{ ranges: [{ start: '2025-01', end: '2025-12' }], categories: [] }],
+      {
+        readChatLedgerMonths: async () => {
+          throw new Error('42501 Not a member of this ledger')
+        },
+        settleQuota: async (_u, _f, p, c) => {
+          settled.push([p, c])
+        },
+        logAudit: (e) => audits.push(e as unknown as Record<string, unknown>),
+      },
+    )
+    const res = await postJson(chatBody(), deps)
+    expect(res.status).toBe(502)
+    expect((await res.json()).code).toBe('upstream')
+    expect(deps.openAiCalls).toBe(1)
+    expect(settled).toEqual([[100, 10]])
+    expect(deps.refunds).toBe(0)
+    expect(audits.at(-1)).toMatchObject({ ok: false, upstream_reason: 'ledger_read' })
+  })
+
+  it('RPC가 예상 밖 모양을 주면 그 숫자로 답하지 않고 upstream', async () => {
+    const { deps } = chatHarness(
+      [{ ranges: [{ start: '2025-01', end: '2025-01' }], categories: [] }],
+      { readChatLedgerMonths: async () => ({ rows: [{ month: '2025-01', amount: -1 }] }) },
+    )
+    const res = await postJson(chatBody(), deps)
+    expect((await res.json()).code).toBe('upstream')
+    expect(deps.openAiCalls).toBe(1)
+  })
+
+  it('answer 실패 → plan+answer 청구분 합산으로 settle', async () => {
+    const settled: number[][] = []
+    const { deps } = chatHarness([{ ranges: [], categories: [] }], {
+      settleQuota: async (_u, _f, p, c) => {
+        settled.push([p, c])
+      },
+    })
+    const inner = deps.callOpenAIPrompt
+    deps.callOpenAIPrompt = async (args) => {
+      if (args.prompt.schemaName === 'chat_turn_result') {
+        throw new OpenAIError('upstream', 'incomplete', {
+          reason: 'incomplete',
+          usage: { promptTokens: 400, completionTokens: 900 },
+        })
+      }
+      return inner(args)
+    }
+    const res = await postJson(chatBody(), deps)
+    expect((await res.json()).code).toBe('upstream')
+    expect(settled).toEqual([[500, 910]])
+  })
+
+  it('카테고리 조회 실패(아직 청구 전) → refund', async () => {
+    const { deps } = chatHarness([], {
+      listChatCategories: async () => {
+        throw new Error('network')
+      },
+    })
+    const res = await postJson(chatBody(), deps)
+    expect((await res.json()).code).toBe('upstream')
+    expect(deps.openAiCalls).toBe(0)
+    expect(deps.refunds).toBe(1)
+    expect(deps.settles).toBe(0)
+  })
+
+  it('plan 형식 오류(YYYY-MM 아님)는 parse — 잘못된 범위로 읽지 않는다', async () => {
+    const { deps, reads } = chatHarness([
+      { ranges: [{ start: '작년', end: '2025-12' }], categories: [] },
+    ])
+    const res = await postJson(chatBody(), deps)
+    expect((await res.json()).code).toBe('parse')
+    expect(reads).toHaveLength(0)
+  })
+})
+
+describe('chat_turn result validation', () => {
+  const scope = { kind: 'none', reason: 'not_needed' }
+  it('reply: 빈 문자열·초과 길이 거부; scope 누락·위조 거부', () => {
+    expect(validateFeatureResult('chat_turn', { reply: '', scope }).ok).toBe(false)
+    expect(validateFeatureResult('chat_turn', { reply: '   ', scope }).ok).toBe(false)
     expect(
-      validateFeatureResult('chat_turn', { reply: 'a'.repeat(CHAT_TURN_LIMITS.replyMax + 1) }).ok,
+      validateFeatureResult('chat_turn', {
+        reply: 'a'.repeat(CHAT_TURN_LIMITS.replyMax + 1),
+        scope,
+      }).ok,
     ).toBe(false)
-    expect(validateFeatureResult('chat_turn', { reply: '네, 가능합니다.' }).ok).toBe(true)
-    expect(validateFeatureResult('chat_turn', { answer: 'x' }).ok).toBe(false)
+    expect(validateFeatureResult('chat_turn', { reply: '네, 가능합니다.', scope }).ok).toBe(true)
+    expect(validateFeatureResult('chat_turn', { reply: '네' }).ok).toBe(false)
+    expect(
+      validateFeatureResult('chat_turn', {
+        reply: '네',
+        scope: {
+          kind: 'ledger',
+          asOf: '2026-12-01',
+          ranges: [],
+          categories: [],
+          adjusted: false,
+          incompleteMonths: [],
+        },
+      }).ok,
+    ).toBe(false)
   })
 })
