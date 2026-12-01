@@ -62,3 +62,4 @@ AGENTS.md
 coverage/
 skills-lock.json
 .vitest/
+.vscode/
