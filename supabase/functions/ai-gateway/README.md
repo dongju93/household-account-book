@@ -95,21 +95,22 @@ The check runs before opt-out, membership and quota, so a refused chat call cost
 nothing and reveals nothing. The client treats the answer like the kill switch:
 the sheet locks and the 앱 AI launcher disappears for the rest of the session.
 
-**Default-off retention (the documented rollout policy):** leave `AI_CHAT_ENABLED`
-unset until _both_ hold —
+**Rollout to additional users:** leave `AI_CHAT_ENABLED` unset until both hold:
 
 1. `AI_FEATURES_ENABLED=true` has been on for at least one week of real use with
    the P0 features and the observed provider spend is on a ≤ ~$50/month
    trajectory (tracker R3), and
-2. the provider-side spend limit is set (this is the binding cost ceiling: the
-   §4.8.1 chat quota of 10/day · 60/month is defined in migration 0011 but has
-   been non-binding since 0018 for the single-owner deployment).
+2. the provider-side spend limit is set.
 
-Then flip it with `supabase secrets set AI_CHAT_ENABLED=true` (tracker R6). Roll
-back with `supabase secrets set AI_CHAT_ENABLED=false` — the global kill switch
-is not needed for that. Hard limits per turn (Edge `validation`, no quota
-claimed): ≤12 messages, ≤500 chars each, last message `user`, snapshot ≤8 KiB;
-the reply is rejected as `parse` above 1,200 chars. Chat is never cached.
+**Single-owner deployment:** the owner can record R3 as skipped and enable chat
+immediately. Applying `AI_CHAT_ENABLED=true` completes R6. The 10/day and 60/month
+chat quotas have been non-binding since migration 0018.
+
+Enable chat with `supabase secrets set AI_CHAT_ENABLED=true` (tracker R6).
+Roll back with `supabase secrets set AI_CHAT_ENABLED=false`.
+Hard limits per turn (Edge `validation`, no quota claimed): ≤12 messages,
+≤500 chars each, last message `user`, snapshot ≤8 KiB. The reply is rejected as
+`parse` above 1,200 chars. Chat is never cached.
 
 ## Deploy (not Amplify)
 
