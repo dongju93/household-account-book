@@ -126,9 +126,10 @@ one database read, all inside one claim:
    month back 60 months, ≤24 distinct months per turn, category names matched to
    the ledger's own), then `chat_ledger_months(p_ledger, p_months, p_today)` runs
    with the **caller's JWT** (SECURITY INVOKER + explicit `is_ledger_member`
-   check). It materializes each month first (no-op for viewers), sums by
-   month × category in SQL, resolves monthly targets like the dashboard, and
-   reports months whose recurring items are still missing. It returns one jsonb
+   check). It is read-only — it never materializes recurring items (migration
+   0022), so it sums only existing rows by month × category in SQL, resolves
+   monthly targets like the dashboard, and reports months whose recurring items
+   have not been materialized yet (for any role). It returns one jsonb
    document because a row-set RPC would be clipped at PostgREST `max_rows`.
 3. **Answer** (`chat_turn_result` schema, `{ reply }` only) from the read,
    presented with ₩ strings computed in `chat.ts`.

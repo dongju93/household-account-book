@@ -298,7 +298,7 @@ export type ChatQueryScope =
       categories: string[]
       /** True when the requested range was clamped, shortened, or partly dropped. */
       adjusted: boolean
-      /** Months (`YYYY-MM`) where active recurring items are still not materialized. */
+      /** Months (`YYYY-MM`) where active recurring items are not materialized yet; the chat read never materializes them itself. */
       incompleteMonths: string[]
     }
 

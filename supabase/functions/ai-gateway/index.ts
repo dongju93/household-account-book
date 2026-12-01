@@ -257,7 +257,8 @@ function buildDeps(req: Request): GatewayDeps {
 
     async readChatLedgerMonths(ledgerId, months, today) {
       // User JWT, not service role: the RPC is SECURITY INVOKER and checks
-      // membership itself, and materialization must run with the caller's role.
+      // membership itself and RLS must scope the read to the caller. The RPC is
+      // read-only (migration 0022): it never materializes recurring items.
       const { data, error } = await userClient.rpc('chat_ledger_months', {
         p_ledger: ledgerId,
         p_months: months.map((m) => `${m}-01`),
