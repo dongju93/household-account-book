@@ -10,6 +10,7 @@ parse body (≤32 KiB) → getUser → AI_FEATURES_ENABLED → AI_CHAT_ENABLED (
   → is_ledger_member(minRole) → feature input limits
   → cache hit? (same model + reasoning effort + schema-valid; no quota) → claim_ai_quota
   → OpenAI Responses API (effort-derived deadline, strict JSON Schema + domain validate)
+     chat_turn: plan call → chat_ledger_months RPC (caller's JWT) → answer call (chat.ts)
   → settle | refund
   (settle/refund use claim's KST `day` so midnight-crossing calls release the same reservation)
   → optional cache upsert → audit log
@@ -109,8 +110,44 @@ chat quotas have been non-binding since migration 0018.
 Enable chat with `supabase secrets set AI_CHAT_ENABLED=true` (tracker R6).
 Roll back with `supabase secrets set AI_CHAT_ENABLED=false`.
 Hard limits per turn (Edge `validation`, no quota claimed): ≤12 messages,
-≤500 chars each, last message `user`, snapshot ≤8 KiB. The reply is rejected as
-`parse` above 1,200 chars. Chat is never cached.
+≤500 chars each, last message `user`, no other input keys (the retired client
+snapshot `context` is rejected). The reply is rejected as `parse` above 1,200
+chars. Chat is never cached.
+
+### Server-side ledger read (`chat.ts`, migration 0021)
+
+The client sends the conversation only. Each turn is two provider calls around
+one database read, all inside one claim:
+
+1. **Plan** (`chat_query_plan` schema): up to 3 `YYYY-MM` ranges + up to 5
+   category names for the last question, resolved against the KST date. Empty
+   ranges = no ledger figures needed.
+2. **Read**: `resolveChatQuery` clamps the plan to the readable window (current
+   month back 60 months, ≤24 distinct months per turn, category names matched to
+   the ledger's own), then `chat_ledger_months(p_ledger, p_months, p_today)` runs
+   with the **caller's JWT** (SECURITY INVOKER + explicit `is_ledger_member`
+   check). It materializes each month first (no-op for viewers), sums by
+   month × category in SQL, resolves monthly targets like the dashboard, and
+   reports months whose recurring items are still missing. It returns one jsonb
+   document because a row-set RPC would be clipped at PostgREST `max_rows`.
+3. **Answer** (`chat_turn_result` schema, `{ reply }` only) from the read,
+   presented with ₩ strings computed in `chat.ts`.
+
+The response is `{ reply, scope }`. `scope` is built from the **executed**
+query, never from model output, and the client shows it under each answer
+(`kind: 'ledger'` with ranges/categories/asOf/adjusted/incompleteMonths, or
+`kind: 'none'` with `not_needed` / `out_of_window`).
+
+Budget: `tokenEstimateFor('chat_turn')` reserves reasoning once per call (×2);
+the whole turn shares `chatTurnDeadlineMsFor(effort)` (2× the per-call deadline,
+capped at 140s under the 150s platform limit), and the plan call gets at most
+half of it. A failure after the plan call settles the usage already billed
+instead of refunding it; a read failure is logged as `upstream_reason: ledger_read`.
+
+**Deploy order:** `supabase db push` (0021) → `supabase functions deploy
+ai-gateway` → SPA build. Old and new clients are not wire-compatible (the old
+SPA sends `context`, which the new Edge rejects; the new SPA requires `scope`),
+so ship the function and the SPA back to back.
 
 ## Deploy (not Amplify)
 
@@ -132,11 +169,11 @@ curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_
 
 Boot success + audit `ok:false, code:"upstream"` means the handler reached OpenAI (or failed before the call with a missing key) and mapped the failure to 502. The **client** always gets the generic Korean message; the **audit log** carries the real cause:
 
-| Audit field       | Meaning                                                                                       |
-| ----------------- | --------------------------------------------------------------------------------------------- |
-| `upstream_reason` | `http` / `timeout` / `missing_key` / `network` / `parse` / `empty` / `incomplete` / `refusal` |
-| `upstream_status` | Provider HTTP status (when `reason=http`)                                                     |
-| `error_detail`    | Short redacted message (e.g. `OpenAI HTTP 401: …`)                                            |
+| Audit field       | Meaning                                                                                                                                                                 |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `upstream_reason` | `http` / `timeout` / `missing_key` / `network` / `parse` / `empty` / `incomplete` / `refusal` / `ledger_read` (chat only: category list or `chat_ledger_months` failed) |
+| `upstream_status` | Provider HTTP status (when `reason=http`)                                                                                                                               |
+| `error_detail`    | Short redacted message (e.g. `OpenAI HTTP 401: …`)                                                                                                                      |
 
 Common mappings:
 
