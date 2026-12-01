@@ -6,15 +6,10 @@
  * back — only if enough of that deadline is left to finish a second attempt.
  */
 
-import {
-  OPENAI_BASE_URL,
-  requestDeadlineMsFor,
-  type AiFeature,
-  type OpenAIReasoningEffort,
-} from './config.ts'
-import { buildFeaturePrompt } from './schemas.ts'
+import { OPENAI_BASE_URL, requestDeadlineMsFor, type OpenAIReasoningEffort } from './config.ts'
+import { buildFeaturePrompt, type FeaturePrompt, type SingleCallFeature } from './schemas.ts'
 import type { OpenAIResult } from './types.ts'
-import { validateFeatureResult } from './validate.ts'
+import { validateFeatureResult, type ResultValidation } from './validate.ts'
 
 export interface OpenAIUsage {
   promptTokens: number
@@ -24,6 +19,8 @@ export interface OpenAIUsage {
 /** Why the OpenAI call failed - ops logs only; never sent to the client. */
 export type OpenAIFailureReason =
   | 'timeout'
+  /** chat_turn only: the server-side ledger read between the two calls failed. */
+  | 'ledger_read'
   | 'http'
   | 'missing_key'
   | 'network'
@@ -57,7 +54,7 @@ export type FetchLike = typeof fetch
 
 export async function callOpenAIStructured(options: {
   apiKey: string
-  feature: AiFeature
+  feature: SingleCallFeature
   input: unknown
   model: string
   /** Wire `max_output_tokens`: reasoning + visible output. See `maxOutputTokensFor`. */
@@ -69,13 +66,40 @@ export async function callOpenAIStructured(options: {
   deadlineMs?: number
   nowMs?: () => number
 }): Promise<OpenAIResult> {
+  const { feature, input, ...rest } = options
+  return callOpenAIPrompt({
+    ...rest,
+    prompt: buildFeaturePrompt(feature, input),
+    validate: (content) => validateFeatureResult(feature, content),
+  })
+}
+
+/**
+ * Prompt-level core shared by single-call features and the two `chat_turn`
+ * phases: one structured call with a validator-driven retry, inside one
+ * deadline, with every attempt's usage accumulated so a failure still reports
+ * what the provider billed.
+ */
+export async function callOpenAIPrompt(options: {
+  apiKey: string
+  prompt: FeaturePrompt
+  /** Shape/rule check on the parsed JSON; a failure triggers the one retry. */
+  validate: (content: unknown) => ResultValidation
+  model: string
+  maxOutputTokens: number
+  reasoningEffort: OpenAIReasoningEffort
+  safetyIdentifier: string
+  fetchImpl?: FetchLike
+  deadlineMs?: number
+  nowMs?: () => number
+}): Promise<OpenAIResult> {
   const fetchImpl = options.fetchImpl ?? fetch
   const nowMs = options.nowMs ?? Date.now
   // Deadline defaults from the effort so a caller cannot pair a large reasoning
   // budget with a deadline too short to ever receive it.
   const deadlineMs = options.deadlineMs ?? requestDeadlineMsFor(options.reasoningEffort)
   const deadlineAt = nowMs() + deadlineMs
-  const prompt = buildFeaturePrompt(options.feature, options.input)
+  const prompt = options.prompt
 
   let lastParseError: Error | null = null
   let billedUsage: OpenAIUsage = { promptTokens: 0, completionTokens: 0 }
@@ -109,7 +133,7 @@ export async function callOpenAIStructured(options: {
       const content = parseJsonContent(raw.contentText)
       // Schema check before settle/cache: JSON.parse alone accepts wrong shapes
       // (e.g. bullets: "...") that crash clients and poison the insight cache.
-      const shape = validateFeatureResult(options.feature, content)
+      const shape = options.validate(content)
       if (!shape.ok) {
         throw new Error(shape.message)
       }

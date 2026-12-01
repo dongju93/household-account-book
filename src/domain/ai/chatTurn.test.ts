@@ -76,4 +76,23 @@ describe('appendUserTurn', () => {
     expect(clamped).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
     expect(clamped.endsWith(TRUNCATION_MARK)).toBe(true)
   })
+
+  it('keeps extra history fields on messages but strips them from the wire', () => {
+    type Scoped = ChatMessage & { scope: { kind: 'none'; reason: 'not_needed' } }
+    const scope = { kind: 'none' as const, reason: 'not_needed' as const }
+    const history: (ChatMessage | Scoped)[] = [
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'a1', scope },
+    ]
+    const r = appendUserTurn(history, 'q2', LIMITS)
+    if (!r.ok) throw new Error('unreachable')
+
+    expect(r.messages[1]).toEqual({ role: 'assistant', content: 'a1', scope })
+    expect(r.wire).toEqual([
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'user', content: 'q2' },
+    ])
+    for (const m of r.wire) expect(Object.keys(m).sort()).toEqual(['content', 'role'])
+  })
 })

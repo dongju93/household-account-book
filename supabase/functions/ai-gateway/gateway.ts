@@ -5,9 +5,14 @@
  *   getUser → flag (+ chat flag for chat_turn) → opt-out → membership(minRole) → validate →
  *   cache? → claim → OpenAI → settle/refund → audit
  *
+ * `chat_turn` replaces the single OpenAI call with plan → ledger read → answer
+ * (`chat.ts`); everything around it — gates, claim, settle/refund, audit — is
+ * shared.
+ *
  * Injectable deps enable pure acceptance tests without Deno/Docker.
  */
 
+import { runChatTurn, type ChatCategoryRef } from './chat.ts'
 import {
   CACHEABLE_FEATURES,
   FEATURE_MIN_ROLE,
@@ -22,6 +27,7 @@ import {
 } from './config.ts'
 import { MESSAGES, errorBody, httpStatusFor, quotaExceededMessage } from './errors.ts'
 import { OpenAIError } from './openai.ts'
+import type { FeaturePrompt, SingleCallFeature } from './schemas.ts'
 import type {
   AiGatewayOkResponse,
   AiGatewayResponse,
@@ -29,7 +35,13 @@ import type {
   ClaimQuotaResult,
   OpenAIResult,
 } from './types.ts'
-import { parseGatewayBody, periodKeyFor, validateFeatureResult } from './validate.ts'
+import {
+  parseChatTurnInput,
+  parseGatewayBody,
+  periodKeyFor,
+  validateFeatureResult,
+  type ResultValidation,
+} from './validate.ts'
 
 export interface CachedInsight {
   result: unknown
@@ -84,7 +96,7 @@ export interface GatewayDeps {
     reasoningEffort: OpenAIReasoningEffort
   }) => Promise<void>
   callOpenAI: (args: {
-    feature: AiFeature
+    feature: SingleCallFeature
     input: unknown
     model: string
     /** Wire `max_output_tokens`: reasoning + visible output, never visible-only. */
@@ -93,6 +105,23 @@ export interface GatewayDeps {
     /** Hashed user id — the raw UUID must not leave this service. */
     safetyIdentifier: string
   }) => Promise<OpenAIResult>
+  /**
+   * `chat_turn` only: one structured call from a prebuilt prompt (plan or
+   * answer phase). Same retry/deadline/usage semantics as `callOpenAI`.
+   */
+  callOpenAIPrompt: (args: {
+    prompt: FeaturePrompt
+    validate: (content: unknown) => ResultValidation
+    model: string
+    maxOutputTokens: number
+    reasoningEffort: OpenAIReasoningEffort
+    safetyIdentifier: string
+    deadlineMs: number
+  }) => Promise<OpenAIResult>
+  /** `chat_turn` only: the ledger's category names, read with the caller's JWT. */
+  listChatCategories: (ledgerId: string) => Promise<ChatCategoryRef[]>
+  /** `chat_turn` only: `chat_ledger_months` RPC with the caller's JWT; raw jsonb. */
+  readChatLedgerMonths: (ledgerId: string, months: string[], today: string) => Promise<unknown>
   logAudit: (entry: AuditEntry) => void
   nowMs: () => number
   /** Override body size limit (tests). */
@@ -277,14 +306,30 @@ export async function handleAiGateway(req: Request, deps: GatewayDeps): Promise<
   const maxOutputTokens = maxOutputTokensFor(feature, effort)
   let openai: OpenAIResult
   try {
-    openai = await deps.callOpenAI({
-      feature,
-      input,
-      model,
-      maxOutputTokens,
-      reasoningEffort: effort,
-      safetyIdentifier,
-    })
+    if (feature === 'chat_turn') {
+      const chatInput = parseChatTurnInput(input)
+      // Already validated before the claim; a failure here is a parser drift bug.
+      if (!chatInput.ok) throw new Error(`chat_turn input re-parse failed: ${chatInput.message}`)
+      openai = await runChatTurn(
+        { input: chatInput.value, reasoningEffort: effort },
+        {
+          callModel: (call) =>
+            deps.callOpenAIPrompt({ ...call, model, reasoningEffort: effort, safetyIdentifier }),
+          listCategories: () => deps.listChatCategories(ledgerId),
+          readMonths: (months, today) => deps.readChatLedgerMonths(ledgerId, months, today),
+          nowMs: deps.nowMs,
+        },
+      )
+    } else {
+      openai = await deps.callOpenAI({
+        feature,
+        input,
+        model,
+        maxOutputTokens,
+        reasoningEffort: effort,
+        safetyIdentifier,
+      })
+    }
   } catch (e) {
     const billedUsage = e instanceof OpenAIError ? e.usage : undefined
     if (billedUsage) {

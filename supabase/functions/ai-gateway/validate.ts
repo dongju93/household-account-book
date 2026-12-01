@@ -311,12 +311,34 @@ function validateBudgetRecommend(input: unknown): ValidationResult {
 }
 
 function validateChatTurn(input: unknown): ValidationResult {
+  const parsed = parseChatTurnInput(input)
+  return parsed.ok ? okPlaceholder() : parsed
+}
+
+export interface ChatTurnInput {
+  messages: { role: 'user' | 'assistant'; content: string }[]
+}
+
+/**
+ * The one parser for `chat_turn` input; the gateway calls it again to obtain
+ * the typed value it hands to `runChatTurn`. Keys other than `messages` are
+ * rejected — in particular the retired client snapshot (`context`), which the
+ * server no longer reads and must not be mistaken for grounding.
+ */
+export function parseChatTurnInput(
+  input: unknown,
+): { ok: true; value: ChatTurnInput } | ValidationErr {
   if (!isRecord(input)) return fail('chat_turn.input은 객체여야 합니다.')
-  const { messages, context } = input
-  const { messagesMax, contentMax, contextMaxBytes } = CHAT_TURN_LIMITS
+  const unknownKey = Object.keys(input).find((k) => k !== 'messages')
+  if (unknownKey !== undefined) {
+    return fail(`chat_turn.input에 알 수 없는 필드가 있습니다: ${unknownKey.slice(0, 40)}`)
+  }
+  const { messages } = input
+  const { messagesMax, contentMax } = CHAT_TURN_LIMITS
   if (!Array.isArray(messages) || messages.length === 0 || messages.length > messagesMax) {
     return fail(`messages는 1~${messagesMax}개여야 합니다.`)
   }
+  const value: ChatTurnInput['messages'] = []
   for (const m of messages) {
     if (!isRecord(m)) return fail('message 형식이 올바르지 않습니다.')
     if (m.role !== 'user' && m.role !== 'assistant') {
@@ -325,26 +347,15 @@ function validateChatTurn(input: unknown): ValidationResult {
     if (typeof m.content !== 'string' || m.content.length === 0 || m.content.length > contentMax) {
       return fail(`message.content는 1~${contentMax}자여야 합니다.`)
     }
+    value.push({ role: m.role, content: m.content })
   }
   // A turn is always answered from the user's side: a trailing assistant
   // message would make the model continue its own reply, billing a turn that
   // no one asked for.
-  const last = messages[messages.length - 1] as Record<string, unknown>
-  if (last.role !== 'user') {
+  if (value[value.length - 1].role !== 'user') {
     return fail('마지막 message는 user여야 합니다.')
   }
-  if (context !== undefined) {
-    let size: number
-    try {
-      size = new TextEncoder().encode(JSON.stringify(context)).length
-    } catch {
-      return fail('context를 직렬화할 수 없습니다.')
-    }
-    if (size > contextMaxBytes) {
-      return fail('chat context 스냅샷은 8KiB 이하여야 합니다.')
-    }
-  }
-  return okPlaceholder()
+  return { ok: true, value: { messages: value } }
 }
 
 /** Envelope already carries feature/ledger; input shape only was checked. */
@@ -565,7 +576,21 @@ function validateBudgetRecommendResult(result: unknown): ResultValidation {
   return { ok: true }
 }
 
+/**
+ * Final `chat_turn` result: the model's `reply` plus the server-built `scope`.
+ * Use `validateChatReply` for the model's own output (answer phase).
+ */
 function validateChatTurnResult(result: unknown): ResultValidation {
+  if (!isRecord(result)) return resultFail('chat_turn 결과는 객체여야 합니다.')
+  const reply = validateChatReply({ reply: result.reply })
+  if (!reply.ok) return reply
+  return isChatQueryScope(result.scope)
+    ? { ok: true }
+    : resultFail('scope 형식이 올바르지 않습니다.')
+}
+
+/** Answer-phase output: exactly `{ reply }`, non-empty and within `replyMax`. */
+export function validateChatReply(result: unknown): ResultValidation {
   if (!isRecord(result)) return resultFail('chat_turn 결과는 객체여야 합니다.')
   const { reply } = result
   if (typeof reply !== 'string' || reply.trim().length === 0) {
@@ -575,4 +600,70 @@ function validateChatTurnResult(result: unknown): ResultValidation {
     return resultFail(`reply는 ${CHAT_TURN_LIMITS.replyMax}자 이하여야 합니다.`)
   }
   return { ok: true }
+}
+
+const YEAR_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/
+
+function isYearMonth(v: unknown): v is string {
+  return typeof v === 'string' && YEAR_MONTH_RE.test(v)
+}
+
+function isChatQueryScope(v: unknown): boolean {
+  if (!isRecord(v)) return false
+  if (v.kind === 'none') return v.reason === 'not_needed' || v.reason === 'out_of_window'
+  if (v.kind !== 'ledger') return false
+  return (
+    typeof v.asOf === 'string' &&
+    DATE_RE.test(v.asOf) &&
+    Array.isArray(v.ranges) &&
+    v.ranges.length > 0 &&
+    v.ranges.every(
+      (r) => isRecord(r) && isYearMonth(r.start) && isYearMonth(r.end) && r.start <= r.end,
+    ) &&
+    Array.isArray(v.categories) &&
+    v.categories.every((c) => typeof c === 'string') &&
+    typeof v.adjusted === 'boolean' &&
+    Array.isArray(v.incompleteMonths) &&
+    v.incompleteMonths.every(isYearMonth)
+  )
+}
+
+/** Plan-phase output as requested by the model — not yet clamped to the window. */
+export interface ChatQueryPlan {
+  ranges: { start: string; end: string }[]
+  categories: string[]
+}
+
+/**
+ * Parse the plan call's JSON. Format errors (bad month strings, too many
+ * entries) fail here and trigger the one retry; *semantic* problems — a month
+ * outside the readable window, an unknown category — are not errors: the
+ * server clamps them in `resolveChatQuery` and reports the adjustment.
+ */
+export function parseChatPlan(
+  content: unknown,
+): { ok: true; value: ChatQueryPlan } | ResultValidationErr {
+  if (!isRecord(content)) return resultFail('plan은 객체여야 합니다.')
+  const { ranges, categories } = content
+  const { queryRangesMax, queryCategoriesMax } = CHAT_TURN_LIMITS
+  if (!Array.isArray(ranges) || ranges.length > queryRangesMax) {
+    return resultFail(`ranges는 0~${queryRangesMax}개여야 합니다.`)
+  }
+  if (!ranges.every((r) => isRecord(r) && isYearMonth(r.start) && isYearMonth(r.end))) {
+    return resultFail('ranges의 start/end는 YYYY-MM이어야 합니다.')
+  }
+  if (
+    !Array.isArray(categories) ||
+    categories.length > queryCategoriesMax ||
+    !categories.every((c) => typeof c === 'string' && c.trim().length > 0 && c.length <= 40)
+  ) {
+    return resultFail(`categories는 1~40자 문자열 0~${queryCategoriesMax}개여야 합니다.`)
+  }
+  return {
+    ok: true,
+    value: {
+      ranges: ranges.map((r) => ({ start: r.start as string, end: r.end as string })),
+      categories: categories.map((c) => (c as string).trim()),
+    },
+  }
 }

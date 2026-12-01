@@ -90,7 +90,9 @@ export const TOKEN_ESTIMATE: Record<AiFeature, number> = {
   period_explain: 1000,
   month_close_narrative: 650,
   budget_recommend: 800,
-  chat_turn: 2000,
+  // Two calls per turn: plan (~1.5k in incl. category list, ~0.2k out) +
+  // answer (~3k in incl. the ledger read, ~0.4k out).
+  chat_turn: 5000,
 }
 
 /**
@@ -152,9 +154,26 @@ export function maxOutputTokensFor(feature: AiFeature, effort: OpenAIReasoningEf
   return VISIBLE_OUTPUT_TOKENS[feature] + REASONING_HEADROOM_TOKENS[effort]
 }
 
+/**
+ * Provider calls one gateway request makes. `chat_turn` plans its ledger read
+ * in one call and answers in a second, and each call reasons separately — so
+ * the reasoning reservation scales with the call count.
+ */
+export const MODEL_CALLS_PER_REQUEST: Record<AiFeature, number> = {
+  nl_txn_parse: 1,
+  category_suggest: 1,
+  month_insight: 1,
+  period_explain: 1,
+  month_close_narrative: 1,
+  budget_recommend: 1,
+  chat_turn: 2,
+}
+
 /** The only supported way to compute the pre-call quota reservation. */
 export function tokenEstimateFor(feature: AiFeature, effort: OpenAIReasoningEffort): number {
-  return TOKEN_ESTIMATE[feature] + REASONING_ESTIMATE_TOKENS[effort]
+  return (
+    TOKEN_ESTIMATE[feature] + REASONING_ESTIMATE_TOKENS[effort] * MODEL_CALLS_PER_REQUEST[feature]
+  )
 }
 
 /**
@@ -187,6 +206,25 @@ export const REQUEST_DEADLINE_MS: Record<OpenAIReasoningEffort, number> = {
 /** The only supported way to build the request deadline. */
 export function requestDeadlineMsFor(effort: OpenAIReasoningEffort): number {
   return REQUEST_DEADLINE_MS[effort]
+}
+
+/**
+ * Whole-turn wall clock for `chat_turn` (plan call + ledger read + answer call).
+ * Two per-call budgets, capped below Supabase's 150s gateway timeout with room
+ * for the auth/quota round trips and the ledger RPC around the two calls.
+ */
+export const CHAT_TURN_DEADLINE_CEILING_MS = 140_000
+
+export function chatTurnDeadlineMsFor(effort: OpenAIReasoningEffort): number {
+  return Math.min(2 * REQUEST_DEADLINE_MS[effort], CHAT_TURN_DEADLINE_CEILING_MS)
+}
+
+/** Visible output of the chat plan call (a few month ranges + category names). */
+export const CHAT_PLAN_VISIBLE_OUTPUT_TOKENS = 300
+
+/** `max_output_tokens` for the plan call; the answer call uses `maxOutputTokensFor('chat_turn', …)`. */
+export function chatPlanMaxOutputTokensFor(effort: OpenAIReasoningEffort): number {
+  return CHAT_PLAN_VISIBLE_OUTPUT_TOKENS + REASONING_HEADROOM_TOKENS[effort]
 }
 
 export function isAiFeature(value: unknown): value is AiFeature {
@@ -226,13 +264,25 @@ export function isAiChatEnabled(envValue: string | undefined | null): boolean {
 }
 
 /**
- * `chat_turn` hard limits (docs/4 §4.8.4, §5.4). Mirror `AI_LIMITS.chatTurn` in
- * `src/ai/types.ts`. `replyMax` bounds the model's visible answer so a runaway
- * reply is rejected as `parse` instead of rendered.
+ * `chat_turn` hard limits (docs/4 §4.8.4, §5.4). The first three mirror
+ * `AI_LIMITS.chatTurn` in `src/ai/types.ts`. `replyMax` bounds the model's
+ * visible answer so a runaway reply is rejected as `parse` instead of rendered.
+ *
+ * The query limits bound what one turn may read server-side:
+ * - `lookbackMonths`: oldest readable month is current − (lookbackMonths − 1).
+ *   60 covers "재작년" and multi-year comparisons without opening the whole history.
+ * - `queryMonthsMax`: distinct months read per turn (also enforced by the
+ *   `chat_ledger_months` RPC). 24 = two full years side by side.
+ * - `queryRangesMax` / `queryCategoriesMax`: plan schema caps.
+ * - `plannerCategoriesMax`: category names offered to the planner.
  */
 export const CHAT_TURN_LIMITS = {
   messagesMax: 12,
   contentMax: 500,
-  contextMaxBytes: 8 * 1024,
   replyMax: 1200,
+  lookbackMonths: 60,
+  queryMonthsMax: 24,
+  queryRangesMax: 3,
+  queryCategoriesMax: 5,
+  plannerCategoriesMax: 120,
 } as const

@@ -112,13 +112,7 @@ export const AI_LIMITS = {
   chatTurn: {
     messagesMax: 12,
     contentMax: 500,
-    contextMaxBytes: 8 * 1024,
     replyMax: 1200,
-    /** Snapshot caps — client-side only; the Edge enforces the byte cap. */
-    monthsMax: 3,
-    topExpensesMax: 5,
-    achievementsMax: 40,
-    categoryChangesMax: 5,
   },
   dataVersionHashMax: 128,
 } as const
@@ -265,55 +259,50 @@ export interface PeriodExplainResult {
   periodKey: string
 }
 
-// ── chat_turn (docs/4 §5.4, §4.8.4; tracker S12) ─────────────────────────────
+// ── chat_turn (docs/4 §5.4, §4.8.4) ─────────────────────────────────────────
 
 /**
- * Read-only ledger snapshot the chat sheet sends with every turn. Aggregates
- * only — no transaction rows, ids, or memos — built by `buildChatSnapshot` from
- * the same domain functions the dashboard/reports use (never by re-wrapping a
- * WebMCP tool's output, docs/4 §4.9). Must serialize to ≤ `contextMaxBytes`.
+ * The client sends the conversation only. The Edge plans which months the
+ * question needs, reads those aggregates from the ledger with the caller's JWT,
+ * and answers from them — no client-built snapshot travels with a turn.
  */
-export interface ChatSnapshotMonth {
-  month: string // YYYY-MM
-  income: number
-  expense: number
-  saving: number
-  investment: number
-  balance: number
-  topExpenses: { name: string; amount: number; pct: number }[]
-}
-
-export interface ChatSnapshot {
-  today: string // YYYY-MM-DD
-  currentMonth: string // YYYY-MM — in progress; its totals are month-to-date
-  /** Oldest → newest, ending at `currentMonth`. */
-  months: ChatSnapshotMonth[]
-  /** Current-month budget/goal rows. */
-  achievements: {
-    name: string
-    type: 'expense' | 'saving'
-    target: number
-    actual: number
-    status: ExpenseStatus | SavingStatus
-  }[]
-  /** Last two months compared, biggest movers first. */
-  categoryChanges: {
-    name: string
-    previousAmount: number
-    latestAmount: number
-    delta: number
-    deltaPct: number
-  }[]
-  /** True when the byte cap dropped rows, so the model never claims completeness. */
-  truncated: boolean
-}
-
 export interface ChatTurnInput {
   /** ≤ 12, each ≤ 500 chars, last one `user` — send `appendUserTurn(...).wire`. */
   messages: ChatMessage[]
-  context: ChatSnapshot
 }
+
+/** Inclusive month range, `YYYY-MM`; `start <= end`. */
+export interface ChatQueryRange {
+  start: string
+  end: string
+}
+
+/**
+ * What the Edge actually read to produce one reply — built by the server from
+ * the executed query, never by the model, so it can be shown as the answer's
+ * provenance. Mirror of `ChatQueryScope` in `supabase/functions/ai-gateway/chat.ts`.
+ */
+export type ChatQueryScope =
+  | {
+      kind: 'none'
+      /** `not_needed`: the question needs no ledger figures. `out_of_window`: every requested month was outside the readable window. */
+      reason: 'not_needed' | 'out_of_window'
+    }
+  | {
+      kind: 'ledger'
+      /** KST day the read was cut at (`YYYY-MM-DD`); the current month is month-to-date. */
+      asOf: string
+      /** Executed ranges after clamping, in the order the question asked for them. */
+      ranges: ChatQueryRange[]
+      /** Category names the read was narrowed to (exact ledger names); empty = whole ledger. */
+      categories: string[]
+      /** True when the requested range was clamped, shortened, or partly dropped. */
+      adjusted: boolean
+      /** Months (`YYYY-MM`) where active recurring items are not materialized yet; the chat read never materializes them itself. */
+      incompleteMonths: string[]
+    }
 
 export interface ChatTurnResult {
   reply: string
+  scope: ChatQueryScope
 }
