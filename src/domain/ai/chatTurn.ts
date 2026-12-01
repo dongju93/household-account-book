@@ -16,12 +16,21 @@ export interface ChatTurnLimits {
   contentMax: number
 }
 
-export type AppendUserTurnResult =
+/** The turn the user is appending now; the only message kind this module creates. */
+type UserTurn = { role: 'user'; content: string }
+
+export type AppendUserTurnResult<M extends ChatMessage> =
   | {
       ok: true
-      /** The conversation to keep on screen — assistant replies stay full length. */
-      messages: ChatMessage[]
-      /** The same turns clamped to the wire caps — the only shape to send to the Edge. */
+      /**
+       * The conversation to keep on screen — assistant replies stay full length,
+       * and any extra fields on `M` (e.g. an answer's `scope`) survive here.
+       */
+      messages: (M | UserTurn)[]
+      /**
+       * The same turns clamped to the wire caps, rebuilt as `{ role, content }` only —
+       * the only shape to send to the Edge.
+       */
       wire: ChatMessage[]
     }
   | { ok: false; reason: 'empty' | 'too_long' }
@@ -38,23 +47,30 @@ export const TRUNCATION_MARK = '…'
  * Keeps the **newest** messages when the history overflows: the question being
  * asked is the one that must survive, and the oldest turns are the least likely
  * to still matter. Trimming never splits below a whole message, so the model
- * may see a conversation that starts mid-way — acceptable, since every turn
- * also carries the full snapshot and the prompt treats history as data only.
+ * may see a conversation that starts mid-way — acceptable: the server re-plans
+ * its ledger read on every turn from the conversation, so a trimmed early turn
+ * only loses conversational context, not data.
  */
-export function appendUserTurn(
-  history: readonly ChatMessage[],
+export function appendUserTurn<M extends ChatMessage>(
+  history: readonly M[],
   text: string,
   limits: ChatTurnLimits,
-): AppendUserTurnResult {
+): AppendUserTurnResult<M> {
   const content = text.trim()
   if (content.length === 0) return { ok: false, reason: 'empty' }
   if (content.length > limits.contentMax) return { ok: false, reason: 'too_long' }
 
-  const messages = [...history, { role: 'user' as const, content }].slice(-limits.messagesMax)
+  const userTurn: UserTurn = { role: 'user', content }
+  const messages = [...history, userTurn].slice(-limits.messagesMax)
   return {
     ok: true,
     messages,
-    wire: messages.map((m) => ({ ...m, content: clampContent(m.content, limits.contentMax) })),
+    // Whitelist the wire fields rather than spreading `m`: an extra field such as
+    // an answer's `scope` must never reach the gateway.
+    wire: messages.map((m) => ({
+      role: m.role,
+      content: clampContent(m.content, limits.contentMax),
+    })),
   }
 }
 
